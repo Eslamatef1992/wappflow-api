@@ -8,7 +8,7 @@ import { h, bad, notFound, required, paginate, slugify } from '../lib/util.js';
 import { requireAuth, requireSuperadmin, signToken, publicUser } from '../lib/auth.js';
 import { queueEmail, mailEnabled, sendEmail, buildEmail } from '../services/email.js';
 import { addCredits } from '../services/otp.js';
-import { serializePlan, createInvoice, markInvoicePaid, activateTenant, startTrial, usageFor, LIMIT_KEYS, FEATURE_KEYS } from '../services/billing.js';
+import { serializePlan, createInvoice, createCustomInvoice, payLink, markInvoicePaid, activateTenant, startTrial, usageFor, LIMIT_KEYS, FEATURE_KEYS } from '../services/billing.js';
 
 const r = Router();
 r.use(requireAuth, requireSuperadmin);
@@ -129,6 +129,40 @@ r.post('/users/:id/password', h(async (req, res) => {
   await db('users').where({ id: user.id }).update({ password_hash: await bcrypt.hash(password, 10), is_active: true });
   await insert('audit_logs', { user_id: req.user.id, tenant_id: user.tenant_id, action: 'user.password_reset', meta: s({ user_id: user.id, email: user.email }), created_at: now() });
   res.json({ ok: true, email: user.email, name: user.name, password });
+}));
+
+/**
+ * Payment link for a workspace owner: { type: 'plan' | 'custom' | 'invoice', planId, interval, amount, description, invoiceId, sendEmail }.
+ * Returns a public /pay/<token> page where the owner pays by card or PayPal without signing in.
+ */
+r.post('/tenants/:id/payment-link', h(async (req, res) => {
+  const b = req.body || {};
+  const tenant = await db('tenants').where({ id: +req.params.id }).first();
+  if (!tenant) throw bad('Workspace not found');
+  let invoice;
+  if (b.type === 'invoice') {
+    invoice = await db('invoices').where({ id: +b.invoiceId, tenant_id: tenant.id }).first();
+    if (!invoice) throw bad('Invoice not found');
+    if (invoice.status !== 'unpaid') throw bad(`This invoice is ${invoice.status}`);
+  } else if (b.type === 'custom') {
+    invoice = await createCustomInvoice({ tenantId: tenant.id, amount: b.amount, description: b.description, dueInDays: Math.min(Math.max(+b.dueInDays || 7, 1), 60) });
+  } else {
+    const plan = await db('plans').where({ id: +b.planId }).first();
+    if (!plan) throw bad('Choose a plan');
+    const interval = b.interval === 'yearly' ? 'yearly' : 'monthly';
+    // the new link replaces any open plan invoice, so the owner can't pay twice
+    await db('invoices').where({ tenant_id: tenant.id, status: 'unpaid' }).where({ custom: false }).whereNull('credits').update({ status: 'void', notes: 'Replaced by a new payment link' });
+    const sub = await db('subscriptions').where({ tenant_id: tenant.id }).orderBy('id', 'desc').first();
+    if (sub) await db('subscriptions').where({ id: sub.id }).update({ billing_interval: interval });
+    invoice = await createInvoice({ tenantId: tenant.id, planId: plan.id, interval, dueInDays: Math.min(Math.max(+b.dueInDays || 7, 1), 60), email: false });
+  }
+  const url = await payLink(invoice);
+  invoice = await db('invoices').where({ id: invoice.id }).first();
+  const owner = await db('users').where({ tenant_id: tenant.id, role: 'owner' }).first();
+  let emailed = false;
+  if (b.sendEmail !== false && owner?.email && mailEnabled()) { await queueEmail('invoice', { tenantId: tenant.id, invoiceId: invoice.id }); emailed = true; }
+  await insert('audit_logs', { user_id: req.user.id, tenant_id: tenant.id, action: 'invoice.payment_link', meta: s({ invoice: invoice.number, type: b.type || 'plan' }), created_at: now() });
+  res.json({ url, emailed, invoice, owner: owner ? { name: owner.name, email: owner.email } : null });
 }));
 
 /** Activate as paid: { planId, interval, periods | until, amount, reference, sendReceipt } */

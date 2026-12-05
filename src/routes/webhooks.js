@@ -68,6 +68,7 @@ r.get('/api/billing/paypal/return', h(async (req, res) => {
   try { paid = await capturePaypalOrder(req.query.token); } catch (e) { console.error('[paypal] return', e.message); }
   // credit packs come back to the OTP page, plan invoices to billing
   const inv = paid || (req.query.token && await db('invoices').where({ provider: 'paypal', provider_ref: String(req.query.token) }).first());
+  if (req.query.from === 'link' && inv?.pay_token) return res.redirect(`${config.apiUrl}/pay/${inv.pay_token}?payment=${paid ? 'success' : 'pending'}`);
   const page = +inv?.credits > 0 ? 'otp' : 'billing';
   res.redirect(`${config.appUrl}/app/${page}?payment=${paid ? 'success' : 'pending'}`);
 }));

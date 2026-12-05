@@ -63,7 +63,7 @@ function layout({ preheader, en, ar }) {
 
 const plain = (en, ar) => [en, ar].map((c) => [c.title, ...c.paras.map((p) => p.replace(/<[^>]+>/g, '')), ...(c.rows || []).map(([k, v]) => `${k}: ${v}`), c.button ? `${c.button.label}: ${c.button.url}` : ''].join('\n')).join('\n\n----\n\n');
 
-export function buildEmail(kind, { tenant, owner, invoice, plan, sub }) {
+export function buildEmail(kind, { tenant, owner, invoice, plan, sub, payUrl }) {
   const name = esc((owner.name || '').split(' ')[0] || owner.name || '');
   const billing = `${config.appUrl}/app/billing`;
   const brand = esc(config.brand);
@@ -115,15 +115,15 @@ export function buildEmail(kind, { tenant, owner, invoice, plan, sub }) {
     preheader = `Your ${plan?.name || ''} plan invoice is ready to pay.`;
     en = {
       title: `Invoice ${esc(invoice.number)}`,
-      paras: [`Hi ${name}, here is the invoice for <b>${esc(tenant.name)}</b>. Pay it online to activate or continue your plan.`],
-      rows: [['Plan', esc(invoice.notes || plan?.name || '')], ['Amount', amount], ['Due', day(invoice.due_at, 'en')]],
-      button: { label: 'Pay now', url: billing },
+      paras: [invoice.custom ? `Hi ${name}, here is a payment request for <b>${esc(tenant.name)}</b>. You can pay it online by Visa, Mastercard or PayPal.` : `Hi ${name}, here is the invoice for <b>${esc(tenant.name)}</b>. Pay it online to activate or continue your plan.`],
+      rows: [[invoice.custom ? 'For' : 'Plan', esc(invoice.notes || plan?.name || '')], ['Amount', amount], ['Due', day(invoice.due_at, 'en')]],
+      button: { label: 'Pay now', url: payUrl || billing },
     };
     ar = {
       title: `فاتورة ${esc(invoice.number)}`,
-      paras: [`مرحباً ${name}، هذه فاتورة <b>${esc(tenant.name)}</b>. ادفعها إلكترونياً لتفعيل باقتك أو استمرارها.`],
-      rows: [['الباقة', esc(plan?.name || invoice.notes || '')], ['المبلغ', amount], ['تاريخ الاستحقاق', day(invoice.due_at, 'ar')]],
-      button: { label: 'ادفع الآن', url: `${billing}?lang=ar` },
+      paras: [invoice.custom ? `مرحباً ${name}، هذا طلب دفع لـ <b>${esc(tenant.name)}</b>. يمكنك الدفع إلكترونياً بفيزا أو ماستركارد أو PayPal.` : `مرحباً ${name}، هذه فاتورة <b>${esc(tenant.name)}</b>. ادفعها إلكترونياً لتفعيل باقتك أو استمرارها.`],
+      rows: [[invoice.custom ? 'مقابل' : 'الباقة', esc(invoice.custom ? invoice.notes : plan?.name || invoice.notes || '')], ['المبلغ', amount], ['تاريخ الاستحقاق', day(invoice.due_at, 'ar')]],
+      button: { label: 'ادفع الآن', url: payUrl ? `${payUrl}?lang=ar` : `${billing}?lang=ar` },
     };
   } else if (kind === 'receipt') {
     const amount = money(invoice.amount, invoice.currency);
@@ -132,14 +132,14 @@ export function buildEmail(kind, { tenant, owner, invoice, plan, sub }) {
     const via = invoice.provider === 'paypal' ? 'PayPal' : invoice.provider === 'tap' ? 'card' : invoice.provider || '';
     en = {
       title: 'Payment received. Thank you!',
-      paras: [`Hi ${name}, we received your payment for <b>${esc(tenant.name)}</b>. Your plan is active${sub?.current_period_end ? ` until <b>${day(sub.current_period_end, 'en')}</b>` : ''}.`],
-      rows: [['Invoice', esc(invoice.number)], ['Plan', esc(plan?.name || invoice.notes || '')], ['Amount paid', amount], ...(via ? [['Paid with', esc(via)]] : []), ['Date', day(invoice.paid_at, 'en')]],
+      paras: [invoice.custom ? `Hi ${name}, we received your payment for <b>${esc(tenant.name)}</b>.` : `Hi ${name}, we received your payment for <b>${esc(tenant.name)}</b>. Your plan is active${sub?.current_period_end ? ` until <b>${day(sub.current_period_end, 'en')}</b>` : ''}.`],
+      rows: [['Invoice', esc(invoice.number)], [invoice.custom ? 'For' : 'Plan', esc(invoice.custom ? invoice.notes : plan?.name || invoice.notes || '')], ['Amount paid', amount], ...(via ? [['Paid with', esc(via)]] : []), ['Date', day(invoice.paid_at, 'en')]],
       button: { label: 'Open your dashboard', url: `${config.appUrl}/app` },
     };
     ar = {
       title: 'تم استلام الدفع. شكراً لك!',
-      paras: [`مرحباً ${name}، استلمنا دفعتك لـ <b>${esc(tenant.name)}</b>. باقتك مفعّلة${sub?.current_period_end ? ` حتى <b>${day(sub.current_period_end, 'ar')}</b>` : ''}.`],
-      rows: [['الفاتورة', esc(invoice.number)], ['الباقة', esc(plan?.name || invoice.notes || '')], ['المبلغ المدفوع', amount], ...(via ? [['طريقة الدفع', esc(via)]] : []), ['التاريخ', day(invoice.paid_at, 'ar')]],
+      paras: [invoice.custom ? `مرحباً ${name}، استلمنا دفعتك لـ <b>${esc(tenant.name)}</b>.` : `مرحباً ${name}، استلمنا دفعتك لـ <b>${esc(tenant.name)}</b>. باقتك مفعّلة${sub?.current_period_end ? ` حتى <b>${day(sub.current_period_end, 'ar')}</b>` : ''}.`],
+      rows: [['الفاتورة', esc(invoice.number)], [invoice.custom ? 'مقابل' : 'الباقة', esc(invoice.custom ? invoice.notes : plan?.name || invoice.notes || '')], ['المبلغ المدفوع', amount], ...(via ? [['طريقة الدفع', esc(via)]] : []), ['التاريخ', day(invoice.paid_at, 'ar')]],
       button: { label: 'افتح لوحة التحكم', url: `${config.appUrl}/app?lang=ar` },
     };
   } else {
@@ -156,8 +156,11 @@ registerJob('email.send', async (p) => {
   const invoice = p.invoiceId ? await db('invoices').where({ id: p.invoiceId }).first() : null;
   if (p.kind !== 'welcome' && !invoice) return;
   if (p.kind === 'invoice' && invoice.status !== 'unpaid') return; // paid or replaced before we got to it
-  const plan = invoice?.plan_id ? await db('plans').where({ id: invoice.plan_id }).first() : await db('plans').where({ id: tenant.plan_id }).first();
+  const plan = invoice?.plan_id ? await db('plans').where({ id: invoice.plan_id }).first() : invoice?.custom ? null : await db('plans').where({ id: tenant.plan_id }).first();
   const sub = await db('subscriptions').where({ tenant_id: tenant.id }).orderBy('id', 'desc').first();
-  const mail = buildEmail(p.kind, { tenant, owner, invoice, plan: plan && { ...plan, limits: j(plan.limits, {}) }, sub });
+  // invoice emails link to the public payment page, so the owner can pay without signing in
+  let payUrl = null;
+  if (p.kind === 'invoice' && !(+invoice.credits > 0)) { const { payLink } = await import('./billing.js'); payUrl = await payLink(invoice); }
+  const mail = buildEmail(p.kind, { tenant, owner, invoice, plan: plan && { ...plan, limits: j(plan.limits, {}) }, sub, payUrl });
   await sendEmail({ to: owner.name ? `${owner.name.replace(/[<>",]/g, '')} <${owner.email}>` : owner.email, ...mail });
 });

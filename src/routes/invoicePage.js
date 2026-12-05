@@ -6,9 +6,9 @@ import { config } from '../config.js';
 
 const r = Router();
 
-const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+export const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const dp = (cur) => (['KWD', 'BHD', 'OMR', 'JOD'].includes(cur) ? 3 : 2);
-const amount = (n, cur) => `<bdi dir="ltr">${(+n || 0).toFixed(dp(cur))} ${esc(cur)}</bdi>`;
+export const amount = (n, cur) => `<bdi dir="ltr">${(+n || 0).toFixed(dp(cur))} ${esc(cur)}</bdi>`;
 
 const T = {
   en: {
@@ -23,7 +23,7 @@ const T = {
   },
 };
 
-function page(lang, title, body) {
+export function page(lang, title, body) {
   const ar = lang === 'ar';
   return `<!doctype html>
 <html lang="${lang}" dir="${ar ? 'rtl' : 'ltr'}">

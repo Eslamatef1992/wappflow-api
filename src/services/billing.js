@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 // Plans, limits, subscriptions, invoices and online payment (Tap Payments: KNET, cards, Apple Pay).
 import { config } from '../config.js';
 import { db, j, s, now, insert, period } from '../db.js';
@@ -95,7 +96,7 @@ async function nextInvoiceNumber() {
   return `INV-${y}-${String(c).padStart(5, '0')}`;
 }
 
-export async function createInvoice({ tenantId, planId, interval = 'monthly', notes, periodStart, dueInDays = config.graceDays }) {
+export async function createInvoice({ tenantId, planId, interval = 'monthly', notes, periodStart, dueInDays = config.graceDays, email = true }) {
   const plan = await db('plans').where({ id: planId }).first();
   if (!plan) throw bad('Plan not found');
   const sub = await db('subscriptions').where({ tenant_id: tenantId }).orderBy('id', 'desc').first();
@@ -112,7 +113,7 @@ export async function createInvoice({ tenantId, planId, interval = 'monthly', no
   const invoice = await db('invoices').where({ id }).first();
   if (amount <= 0) await applyPaidInvoice(invoice, interval);
   // emailed after 2 minutes: skipped automatically if it was paid or replaced by then (the receipt goes out instead)
-  else await queueEmail('invoice', { tenantId, invoiceId: id }, { delayMs: 2 * 60_000 });
+  else if (email) await queueEmail('invoice', { tenantId, invoiceId: id }, { delayMs: 2 * 60_000 });
   return invoice;
 }
 
@@ -133,6 +134,8 @@ export async function createCreditInvoice({ tenantId, packId }) {
 
 /** Called after payment (manual or online). Activates/extends the subscription. */
 export async function applyPaidInvoice(invoice, interval) {
+  // a one-off amount from the admin (setup fee, extra service...): recorded as paid, the plan is not touched
+  if (invoice.custom) return;
   // an OTP credit pack: add the credits, the plan is not touched
   if (+invoice.credits > 0) {
     const { addCredits } = await import('./otp.js');
@@ -197,7 +200,7 @@ export async function activateTenant({ tenantId, planId, interval = 'monthly', p
   const total = amount === null || amount === undefined || amount === '' ? unit * n : Math.max(+amount || 0, 0);
   const label = until ? `until ${new Date(end).toISOString().slice(0, 10)}` : `${n} × ${interval === 'yearly' ? 'year' : 'month'}`;
 
-  await db('invoices').where({ tenant_id: tenantId, status: 'unpaid' }).whereNull('credits').update({ status: 'void', notes: 'Replaced: activated by admin' });
+  await db('invoices').where({ tenant_id: tenantId, status: 'unpaid', custom: false }).whereNull('credits').update({ status: 'void', notes: 'Replaced: activated by admin' });
   const id = await insert('invoices', {
     number: await nextInvoiceNumber(), tenant_id: tenantId, subscription_id: sub?.id || null, plan_id: plan.id,
     amount: total, currency: plan.currency, status: 'paid', provider: 'manual', provider_ref: reference || null,
@@ -211,6 +214,33 @@ export async function activateTenant({ tenantId, planId, interval = 'monthly', p
   emitAdmin('invoice.paid', { id, tenant_id: tenantId });
   if (sendReceipt && total > 0) await queueEmail('receipt', { tenantId, invoiceId: id });
   return { invoice: await db('invoices').where({ id }).first(), subscription: await db('subscriptions').where({ tenant_id: tenantId }).orderBy('id', 'desc').first() };
+}
+
+// ---------------- payment links ----------------
+/** The public link where the owner can pay this invoice without signing in. */
+export async function payLink(invoiceOrId) {
+  const inv = typeof invoiceOrId === 'object' ? invoiceOrId : await db('invoices').where({ id: invoiceOrId }).first();
+  if (!inv) throw bad('Invoice not found');
+  let token = inv.pay_token;
+  if (!token) {
+    token = randomBytes(18).toString('base64url');
+    await db('invoices').where({ id: inv.id }).update({ pay_token: token });
+  }
+  return `${config.apiUrl}/pay/${token}`;
+}
+
+/** A one-off amount for a workspace (not a plan): setup fee, extra service, a custom deal... */
+export async function createCustomInvoice({ tenantId, amount, currency = 'KWD', description, dueInDays = 7 }) {
+  const value = Math.round((+amount || 0) * 1000) / 1000;
+  if (!(value > 0)) throw bad('Enter an amount above 0');
+  const notes = String(description || '').trim().slice(0, 200);
+  if (!notes) throw bad('Describe what the payment is for');
+  const id = await insert('invoices', {
+    number: await nextInvoiceNumber(), tenant_id: tenantId, subscription_id: null, plan_id: null,
+    amount: value, currency, status: 'unpaid', custom: true, notes,
+    due_at: now() + dueInDays * DAY, created_at: now(),
+  });
+  return db('invoices').where({ id }).first();
 }
 
 // ---------------- Tap Payments (KNET / cards / Apple Pay) ----------------
@@ -264,7 +294,7 @@ export async function runBillingCycle() {
   // 1) periods that ended → issue renewal invoice and move to past_due
   const due = await db('subscriptions').whereIn('status', config.trialDays > 0 ? ['trialing', 'active'] : ['active']).andWhere('current_period_end', '<', t);
   for (const sub of due) {
-    const open = await db('invoices').where({ tenant_id: sub.tenant_id, status: 'unpaid' }).whereNull('credits').first();
+    const open = await db('invoices').where({ tenant_id: sub.tenant_id, status: 'unpaid', custom: false }).whereNull('credits').first();
     if (!open) await createInvoice({ tenantId: sub.tenant_id, planId: sub.plan_id, interval: sub.billing_interval, periodStart: sub.current_period_end });
     const fresh = await db('subscriptions').where({ id: sub.id }).first();
     if (fresh.current_period_end < t) {
@@ -275,7 +305,8 @@ export async function runBillingCycle() {
   }
   // 2) unpaid invoices past their due date → suspend the workspace
   //    (only when the paid/trial period is also over: picking a new plan mid-period never locks anyone out early)
-  const overdue = await db('invoices').where({ status: 'unpaid' }).whereNull('credits').andWhere('due_at', '<', t).select('tenant_id');
+  // one-off amounts (custom) never lock a workspace; only plan invoices do
+  const overdue = await db('invoices').where({ status: 'unpaid', custom: false }).whereNull('credits').andWhere('due_at', '<', t).select('tenant_id');
   const ids = [];
   for (const tid of new Set(overdue.map((o) => o.tenant_id))) {
     const sub = await db('subscriptions').where({ tenant_id: tid }).orderBy('id', 'desc').first();

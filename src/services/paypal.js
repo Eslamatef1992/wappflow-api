@@ -56,7 +56,7 @@ async function paypal(method, path, body, headers = {}) {
 }
 
 /** Create a PayPal order for an unpaid invoice and return the approval URL for the customer. */
-export async function createPaypalOrder(invoice, tenant, { card = false } = {}) {
+export async function createPaypalOrder(invoice, tenant, { card = false, fromLink = false } = {}) {
   if (!paypalEnabled()) throw bad('PayPal is not configured on this server.');
   if (invoice.status !== 'unpaid') throw bad(`Invoice is ${invoice.status}`);
   const amount = paypalAmount(invoice);
@@ -76,8 +76,9 @@ export async function createPaypalOrder(invoice, tenant, { card = false } = {}) 
           // card: open PayPal's guest card form (Visa/Mastercard) instead of the PayPal login
           landing_page: card ? 'GUEST_CHECKOUT' : 'LOGIN',
           shipping_preference: 'NO_SHIPPING',
-          return_url: `${config.apiUrl}/api/billing/paypal/return`,
-          cancel_url: `${config.appUrl}/app/${+invoice.credits > 0 ? 'otp' : 'billing'}?payment=canceled`,
+          // paid from a payment link (/pay/<token>): come back to that page, not the dashboard
+          return_url: `${config.apiUrl}/api/billing/paypal/return${fromLink ? '?from=link' : ''}`,
+          cancel_url: fromLink && invoice.pay_token ? `${config.apiUrl}/pay/${invoice.pay_token}?payment=canceled` : `${config.appUrl}/app/${+invoice.credits > 0 ? 'otp' : 'billing'}?payment=canceled`,
         },
       },
     },

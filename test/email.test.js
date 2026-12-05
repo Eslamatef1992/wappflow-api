@@ -77,7 +77,7 @@ test('choosing a plan emails the invoice (unless it is paid first)', async () =>
   assert.ok(mail);
   assert.match(mail.subject, new RegExp(`Invoice ${inv.number} · 15\\.000 KWD`));
   assert.match(mail.html, /Pay now/);
-  assert.match(mail.html, /https:\/\/admin\.wappflow\.online\/app\/billing/);
+  assert.match(mail.html, /\/pay\/[\w-]{20,}"/, "the Pay now button opens the payment link (no sign-in needed)");
   assert.match(mail.html, /ادفع الآن/);
 });
 
