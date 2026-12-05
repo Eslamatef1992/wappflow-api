@@ -3,6 +3,7 @@ import { db, j, s, now, insert } from '../../db.js';
 import { h, bad, notFound, required } from '../../lib/util.js';
 import { getNumber } from '../../services/messaging.js';
 import { clientFor } from '../../whatsapp/client.js';
+import { TOPICS, itemComponents, searchBuiltin, BUILTIN_LIBRARY } from '../../whatsapp/library.js';
 
 const r = Router();
 
@@ -29,30 +30,121 @@ r.get('/templates', h(async (req, res) => {
   res.json((await q.orderBy('updated_at', 'desc')).map(serialize));
 }));
 
-r.get('/templates/:id', h(async (req, res) => {
-  const t = await db('templates').where({ id: req.params.id, tenant_id: req.tenant.id }).first();
-  if (!t) throw notFound('Template');
-  res.json(serialize(t));
-}));
 
 /** Submit a new template to Meta for approval (mock numbers approve instantly). */
-r.post('/templates', h(async (req, res) => {
-  required(req.body, ['name', 'language', 'category', 'components']);
-  const name = String(req.body.name).toLowerCase().trim().replace(/[^a-z0-9_]+/g, '_');
-  if (!/^[a-z0-9_]{1,512}$/.test(name)) throw bad('Name may use lowercase letters, numbers and underscores');
-  if (!['MARKETING', 'UTILITY', 'AUTHENTICATION'].includes(req.body.category)) throw bad('Invalid category');
-  const components = withExamples(req.body.components || []);
+async function submitTemplate(tenantId, b) {
+  required(b, ['name', 'language', 'category', 'components']);
+  const name = cleanName(b.name);
+  if (!['MARKETING', 'UTILITY', 'AUTHENTICATION'].includes(b.category)) throw bad('Invalid category');
+  const components = withExamples(b.components || []);
   if (!components.some((c) => c.type === 'BODY' && c.text)) throw bad('Body text is required');
-  if (await db('templates').where({ tenant_id: req.tenant.id, name, language: req.body.language }).first()) throw bad('A template with this name and language already exists');
+  await assertFreeName(tenantId, name, b.language);
+  const number = await getNumber(tenantId, b.numberId);
+  const result = await clientFor(number).createTemplate({ name, language: b.language, category: b.category, components });
+  return saveTemplate(tenantId, number, result, { name, language: b.language, category: b.category, components });
+}
 
-  const number = await getNumber(req.tenant.id, req.body.numberId);
-  const result = await clientFor(number).createTemplate({ name, language: req.body.language, category: req.body.category, components });
+function cleanName(raw) {
+  const name = String(raw || '').toLowerCase().trim().replace(/[^a-z0-9_]+/g, '_');
+  if (!/^[a-z0-9_]{1,512}$/.test(name)) throw bad('Name may use lowercase letters, numbers and underscores');
+  return name;
+}
+async function assertFreeName(tenantId, name, language) {
+  if (await db('templates').where({ tenant_id: tenantId, name, language }).first()) throw bad('A template with this name and language already exists');
+}
+async function saveTemplate(tenantId, number, result, { name, language, category, components }) {
   const id = await insert('templates', {
-    tenant_id: req.tenant.id, wa_number_id: number.id, meta_id: result.id, name, language: req.body.language,
-    category: result.category || req.body.category, status: result.status || 'PENDING', components: s(components),
+    tenant_id: tenantId, wa_number_id: number.id, meta_id: result.id, name, language,
+    category: result.category || category, status: result.status || 'PENDING', components: s(components),
     created_at: now(), updated_at: now(),
   });
-  res.status(201).json(serialize(await db('templates').where({ id }).first()));
+  return serialize(await db('templates').where({ id }).first());
+}
+
+r.post('/templates', h(async (req, res) => {
+  res.status(201).json(await submitTemplate(req.tenant.id, req.body || {}));
+}));
+
+// ---------- template library (browse ready-made templates, like Meta's Template Library) ----------
+const TOPIC_IDS = new Set(TOPICS.map((t) => t.id));
+/** A Meta library entry → the same shape as our built-in items. */
+function fromMeta(t) {
+  const header = typeof t.header === 'string' ? t.header : t.header?.text || null;
+  return {
+    name: t.name, language: t.language, category: t.category || 'UTILITY', topic: t.topic || null, usecase: t.usecase || null,
+    industry: t.industry || [], header, body: t.body || '', body_params: t.body_params || [], footer: t.footer || null,
+    buttons: (t.buttons || []).map((b) => ({ type: b.type, text: b.text, url: b.url, phone_number: b.phone_number })),
+  };
+}
+async function liveNumber(tenantId, numberId) {
+  const q = db('wa_numbers').where({ tenant_id: tenantId, mode: 'live' }).whereNotNull('waba_id');
+  if (numberId) q.where({ id: numberId });
+  return q.first();
+}
+const withComponents = (item, source) => ({ ...item, source, components: itemComponents(item) });
+
+r.get('/templates/library', h(async (req, res) => {
+  const { search, topic, language, industry } = req.query;
+  const number = await liveNumber(req.tenant.id);
+  let items = null;
+  let notice = null;
+  if (number) {
+    try {
+      const metaLang = language === 'ar' ? 'ar' : language === 'en' ? 'en_US' : language || undefined;
+      const list = await clientFor(number).templateLibrary({ search: search || undefined, topic: TOPIC_IDS.has(topic) && topic !== 'PROMOTIONS' ? topic : undefined, industry: industry || undefined, language: metaLang });
+      items = (list || []).map(fromMeta).map((x) => withComponents(x, 'meta'));
+    } catch (e) {
+      notice = 'Meta\'s template library could not be reached, so ready-made templates are shown instead.';
+    }
+  }
+  const builtin = searchBuiltin({ search, topic, language }).map((x) => withComponents(x, 'builtin'));
+  res.json({ source: items ? 'meta' : 'builtin', notice, topics: TOPICS, items: items ? [...items, ...builtin.filter((b) => b.category === 'MARKETING')] : builtin });
+}));
+
+/** Use a library template: { source: 'meta'|'builtin', libraryName, language, name, numberId, buttonInputs: [{ url, phone_number }] } */
+r.post('/templates/library/use', h(async (req, res) => {
+  const b = req.body || {};
+  if (!b.libraryName) throw bad('Choose a template from the library');
+  const inputs = Array.isArray(b.buttonInputs) ? b.buttonInputs : [];
+  if (b.source === 'meta') {
+    const number = (await liveNumber(req.tenant.id, b.numberId)) || (await liveNumber(req.tenant.id));
+    if (!number) throw bad('Connect a live WhatsApp number to use Meta\'s template library');
+    const client = clientFor(number);
+    const found = (await client.templateLibrary({ name: b.libraryName })) || [];
+    const item = fromMeta(found.find((x) => x.name === b.libraryName && (!b.language || x.language === b.language)) || found[0] || {});
+    if (!item.body) throw bad('That template is no longer in Meta\'s library');
+    const name = cleanName(b.name || item.name);
+    await assertFreeName(req.tenant.id, name, item.language);
+    const buttonInputs = item.buttons.map((btn, i) => {
+      const inp = inputs[i] || {};
+      if (btn.type === 'URL') {
+        const url = String(inp.url || '').trim();
+        if (!/^https?:\/\/\S+$/.test(url)) throw bad(`Enter the website link for the "${btn.text}" button`);
+        const dynamic = url.includes('{{1}}');
+        return { type: 'URL', url: { base_url: url, ...(dynamic ? { url_suffix_example: url.replace('{{1}}', 'ABC123') } : {}) } };
+      }
+      if (btn.type === 'PHONE_NUMBER') {
+        const phone = String(inp.phone_number || '').replace(/[^\d+]/g, '');
+        if (!/^\+?\d{8,15}$/.test(phone)) throw bad(`Enter the phone number for the "${btn.text}" button`);
+        return { type: 'PHONE_NUMBER', phone_number: phone };
+      }
+      return { type: btn.type };
+    });
+    const result = await client.createFromLibrary({ name, language: item.language, libraryName: item.name, buttonInputs });
+    const saved = await saveTemplate(req.tenant.id, number, result, { name, language: item.language, category: 'UTILITY', components: itemComponents(item, inputs) });
+    return res.status(201).json(saved);
+  }
+  const item = BUILTIN_LIBRARY.find((x) => x.name === b.libraryName);
+  if (!item) throw bad('Template not found in the library');
+  item.buttons?.forEach((btn, i) => {
+    const inp = inputs[i] || {};
+    if (btn.type === 'URL' && !/^https?:\/\/\S+$/.test(String(inp.url || '').trim())) throw bad(`Enter the website link for the "${btn.text}" button`);
+    if (btn.type === 'PHONE_NUMBER' && !/^\+?\d{8,15}$/.test(String(inp.phone_number || '').replace(/[^\d+]/g, ''))) throw bad(`Enter the phone number for the "${btn.text}" button`);
+  });
+  const clean = inputs.map((x) => ({ url: x?.url ? String(x.url).trim() : undefined, phone_number: x?.phone_number ? String(x.phone_number).replace(/[^\d+]/g, '') : undefined }));
+  res.status(201).json(await submitTemplate(req.tenant.id, {
+    name: b.name || item.name, language: item.language, category: item.category, numberId: b.numberId, components: itemComponents(item, clean),
+  }));
 }));
 
 /** Pull every template (and its latest approval status) from Meta for all connected WABAs. */
@@ -84,6 +176,12 @@ r.delete('/templates/:id', h(async (req, res) => {
   if (number && req.query.local !== '1') await clientFor(number).deleteTemplate(t.name);
   await db('templates').where({ id: t.id }).del();
   res.json({ ok: true });
+}));
+
+r.get('/templates/:id', h(async (req, res) => {
+  const t = await db('templates').where({ id: req.params.id, tenant_id: req.tenant.id }).first();
+  if (!t) throw notFound('Template');
+  res.json(serialize(t));
 }));
 
 export default r;

@@ -82,6 +82,26 @@ export function clientFor(number) {
       return graph(token, 'POST', `/${number.waba_id}/message_templates`, { name, language, category, components });
     },
 
+    /** Meta's Template Library: pre-written utility templates that businesses can use as they are. */
+    async templateLibrary({ search, topic, usecase, industry, language, name } = {}) {
+      if (isMock) return null;
+      const out = [];
+      let after;
+      let pages = 0;
+      do {
+        const data = await graph(token, 'GET', '/message_template_library', null, { search, topic, usecase, industry, language, name, limit: 100, after });
+        out.push(...(data.data || []));
+        after = data.paging?.next ? data.paging?.cursors?.after : null;
+      } while (after && ++pages < 5);
+      return out;
+    },
+    async createFromLibrary({ name, language, libraryName, buttonInputs }) {
+      if (isMock) return { id: `mock_${Date.now()}`, status: 'APPROVED', category: 'UTILITY' };
+      return graph(token, 'POST', `/${number.waba_id}/message_templates`, {
+        name, language, category: 'UTILITY', library_template_name: libraryName,
+        ...(buttonInputs?.length ? { library_template_button_inputs: JSON.stringify(buttonInputs) } : {}),
+      });
+    },
     async deleteTemplate(name) {
       if (isMock) return { success: true };
       return graph(token, 'DELETE', `/${number.waba_id}/message_templates`, null, { name });
