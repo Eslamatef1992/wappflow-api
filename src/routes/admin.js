@@ -7,6 +7,8 @@ import { config } from '../config.js';
 import { h, bad, notFound, required, paginate, slugify } from '../lib/util.js';
 import { requireAuth, requireSuperadmin, signToken, publicUser } from '../lib/auth.js';
 import { queueEmail, mailEnabled, sendEmail, buildEmail } from '../services/email.js';
+import { messageOut as chatMessageOut } from './liveChat.js';
+import { emitAdmin } from '../lib/events.js';
 import { addCredits } from '../services/otp.js';
 import { serializePlan, createInvoice, createCustomInvoice, payLink, markInvoicePaid, activateTenant, startTrial, usageFor, LIMIT_KEYS, FEATURE_KEYS } from '../services/billing.js';
 
@@ -163,6 +165,56 @@ r.post('/tenants/:id/payment-link', h(async (req, res) => {
   if (b.sendEmail !== false && owner?.email && mailEnabled()) { await queueEmail('invoice', { tenantId: tenant.id, invoiceId: invoice.id }); emailed = true; }
   await insert('audit_logs', { user_id: req.user.id, tenant_id: tenant.id, action: 'invoice.payment_link', meta: s({ invoice: invoice.number, type: b.type || 'plan' }), created_at: now() });
   res.json({ url, emailed, invoice, owner: owner ? { name: owner.name, email: owner.email } : null });
+}));
+
+// ---------- website live chat ("Talk to sales") ----------
+r.get('/chats', h(async (req, res) => {
+  const q = db('support_chats');
+  if (req.query.status === 'open' || req.query.status === 'closed') q.where({ status: req.query.status });
+  if (req.query.q) { const like = `%${req.query.q}%`; q.where((w) => w.where('name', 'like', like).orWhere('contact', 'like', like)); }
+  const chats = await q.orderBy('last_message_at', 'desc').limit(200);
+  const ids = chats.map((c) => c.id);
+  const lastRows = ids.length ? await db('support_messages').whereIn('id', db('support_messages').whereIn('chat_id', ids).groupBy('chat_id').max('id')) : [];
+  const last = Object.fromEntries(lastRows.map((m) => [m.chat_id, m]));
+  const unread = +((await db('support_chats').where('unread_admin', '>', 0).count({ c: '*' }).first())?.c || 0);
+  res.json({
+    unread,
+    data: chats.map((c) => ({ id: c.id, name: c.name, contact: c.contact, lang: c.lang, page: c.page, status: c.status, unread: +c.unread_admin, last_message_at: +c.last_message_at, created_at: +c.created_at, visitor_seen_at: c.visitor_seen_at ? +c.visitor_seen_at : null, last: last[c.id] ? { sender: last[c.id].sender, body: String(last[c.id].body).slice(0, 140) } : null })),
+  });
+}));
+
+r.get('/chats/:id', h(async (req, res) => {
+  const c = await db('support_chats').where({ id: +req.params.id }).first();
+  if (!c) throw bad('Chat not found');
+  await db('support_chats').where({ id: c.id }).update({ unread_admin: 0 });
+  const messages = await db('support_messages').where({ chat_id: c.id }).orderBy('id');
+  res.json({ chat: { id: c.id, name: c.name, contact: c.contact, lang: c.lang, page: c.page, status: c.status, created_at: +c.created_at, visitor_seen_at: c.visitor_seen_at ? +c.visitor_seen_at : null }, messages: messages.map(chatMessageOut) });
+}));
+
+r.post('/chats/:id/messages', h(async (req, res) => {
+  const c = await db('support_chats').where({ id: +req.params.id }).first();
+  if (!c) throw bad('Chat not found');
+  const body = String(req.body?.body ?? '').trim().slice(0, 2000);
+  if (!body) throw bad('Write a reply');
+  const t = now();
+  const id = await insert('support_messages', { chat_id: c.id, sender: 'admin', user_id: req.user.id, body, created_at: t });
+  await db('support_chats').where({ id: c.id }).update({ status: 'open', unread_admin: 0, last_message_at: t });
+  const message = chatMessageOut({ id, sender: 'admin', body, created_at: t });
+  emitAdmin('chat.message', { chatId: c.id, message });
+  res.status(201).json(message);
+}));
+
+r.post('/chats/:id/status', h(async (req, res) => {
+  const status = req.body?.status === 'closed' ? 'closed' : 'open';
+  await db('support_chats').where({ id: +req.params.id }).update({ status, unread_admin: 0 });
+  emitAdmin('chat.status', { chatId: +req.params.id, status });
+  res.json({ ok: true, status });
+}));
+
+r.delete('/chats/:id', h(async (req, res) => {
+  await db('support_messages').where({ chat_id: +req.params.id }).del();
+  await db('support_chats').where({ id: +req.params.id }).del();
+  res.json({ ok: true });
 }));
 
 /** Activate as paid: { planId, interval, periods | until, amount, reference, sendReceipt } */

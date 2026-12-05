@@ -25,6 +25,7 @@ import invoices from './routes/app/invoices.js';
 import otp from './routes/app/otp.js';
 import invoicePage from './routes/invoicePage.js';
 import payPage from './routes/payPage.js';
+import liveChat from './routes/liveChat.js';
 
 export function createApp() {
   const app = express();
@@ -44,6 +45,7 @@ export function createApp() {
   app.use(webhookRoutes);
   app.use(invoicePage); // public invoice links sent on WhatsApp: /i/<token>
   app.use(payPage); // payment links for platform invoices, sent by the admin: /pay/<token>
+  app.use(liveChat); // website live chat ("Talk to sales"): /api/chat/...
 
   const tenantApp = express.Router();
   tenantApp.use(requireAuth);
