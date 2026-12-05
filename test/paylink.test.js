@@ -118,3 +118,12 @@ test('a custom amount is recorded as paid without touching the plan, and never l
   assert.equal(again.data.invoice.id, inv.id);
   assert.equal((await call('POST', `/api/admin/tenants/${tenantId}/payment-link`, { type: 'invoice', invoiceId: r.data.invoice.id })).status, 400, 'already paid');
 });
+
+test('invoice numbers keep counting up after invoices were deleted', async () => {
+  const last = (await db('invoices').orderBy('number', 'desc').first()).number;
+  const n = +last.split('-')[2];
+  await db('invoices').where('number', '<', last).del(); // like deleting a workspace with older invoices
+  const r = await call('POST', `/api/admin/tenants/${tenantId}/payment-link`, { type: 'custom', amount: 150, description: 'API and webhook', sendEmail: false });
+  assert.equal(r.status, 200);
+  assert.equal(+r.data.invoice.number.split('-')[2], n + 1);
+});

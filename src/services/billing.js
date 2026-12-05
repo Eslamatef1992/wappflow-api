@@ -90,10 +90,25 @@ export async function startTrial(tenantId, planId, trx = db) {
   }, trx);
 }
 
+// Next number after the highest one this year. (Counting rows is not enough: deleting a workspace deletes
+// its invoices, and the count would then repeat a number that already exists.)
 async function nextInvoiceNumber() {
   const y = new Date().getUTCFullYear();
-  const c = +(await db('invoices').count({ c: '*' }).first()).c + 1;
-  return `INV-${y}-${String(c).padStart(5, '0')}`;
+  const last = await db('invoices').where('number', 'like', `INV-${y}-%`).orderBy('number', 'desc').first('number');
+  const n = (+String(last?.number || '').split('-')[2] || 0) + 1;
+  return `INV-${y}-${String(n).padStart(5, '0')}`;
+}
+
+/** Insert an invoice with the next free number (retries if two invoices are created at the same moment). */
+async function insertInvoice(row) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await insert('invoices', { ...row, number: await nextInvoiceNumber() });
+    } catch (e) {
+      const dup = e.code === 'ER_DUP_ENTRY' || /UNIQUE constraint failed: invoices\.number/.test(e.message || '');
+      if (!dup || attempt >= 4) throw e;
+    }
+  }
 }
 
 export async function createInvoice({ tenantId, planId, interval = 'monthly', notes, periodStart, dueInDays = config.graceDays, email = true }) {
@@ -102,8 +117,7 @@ export async function createInvoice({ tenantId, planId, interval = 'monthly', no
   const sub = await db('subscriptions').where({ tenant_id: tenantId }).orderBy('id', 'desc').first();
   const start = periodStart || now();
   const amount = interval === 'yearly' ? +plan.price_yearly || +plan.price_monthly * 12 : +plan.price_monthly;
-  const id = await insert('invoices', {
-    number: await nextInvoiceNumber(),
+  const id = await insertInvoice({
     tenant_id: tenantId, subscription_id: sub?.id || null, plan_id: planId,
     amount, currency: plan.currency, status: amount > 0 ? 'unpaid' : 'paid',
     notes: notes || `${plan.name} plan (${interval})`,
@@ -123,8 +137,8 @@ export async function createCreditInvoice({ tenantId, packId }) {
   if (!pack) throw bad('This credit pack is not available');
   // only one open credit invoice at a time: picking another pack replaces it
   await db('invoices').where({ tenant_id: tenantId, status: 'unpaid' }).whereNotNull('credits').update({ status: 'void', notes: 'Replaced by another credit pack' });
-  const id = await insert('invoices', {
-    number: await nextInvoiceNumber(), tenant_id: tenantId, subscription_id: null, plan_id: null,
+  const id = await insertInvoice({
+    tenant_id: tenantId, subscription_id: null, plan_id: null,
     otp_pack_id: pack.id, credits: pack.credits, amount: +pack.price, currency: pack.currency, status: 'unpaid',
     notes: `${pack.credits.toLocaleString('en-US')} WhatsApp OTP credits`, due_at: now() + 3 * DAY, created_at: now(),
   });
@@ -201,8 +215,8 @@ export async function activateTenant({ tenantId, planId, interval = 'monthly', p
   const label = until ? `until ${new Date(end).toISOString().slice(0, 10)}` : `${n} × ${interval === 'yearly' ? 'year' : 'month'}`;
 
   await db('invoices').where({ tenant_id: tenantId, status: 'unpaid', custom: false }).whereNull('credits').update({ status: 'void', notes: 'Replaced: activated by admin' });
-  const id = await insert('invoices', {
-    number: await nextInvoiceNumber(), tenant_id: tenantId, subscription_id: sub?.id || null, plan_id: plan.id,
+  const id = await insertInvoice({
+    tenant_id: tenantId, subscription_id: sub?.id || null, plan_id: plan.id,
     amount: total, currency: plan.currency, status: 'paid', provider: 'manual', provider_ref: reference || null,
     notes: `${plan.name} plan (${label}) · activated by admin${total ? '' : ' · free'}`,
     period_start: start, period_end: end, due_at: t, created_at: t, paid_at: t,
@@ -235,8 +249,8 @@ export async function createCustomInvoice({ tenantId, amount, currency = 'KWD', 
   if (!(value > 0)) throw bad('Enter an amount above 0');
   const notes = String(description || '').trim().slice(0, 200);
   if (!notes) throw bad('Describe what the payment is for');
-  const id = await insert('invoices', {
-    number: await nextInvoiceNumber(), tenant_id: tenantId, subscription_id: null, plan_id: null,
+  const id = await insertInvoice({
+    tenant_id: tenantId, subscription_id: null, plan_id: null,
     amount: value, currency, status: 'unpaid', custom: true, notes,
     due_at: now() + dueInDays * DAY, created_at: now(),
   });
