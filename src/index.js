@@ -12,6 +12,29 @@ import './whatsapp/inbound.js';
 import './services/campaigns.js';
 import './services/flows.js';
 
+// Never sit "online" without listening: a failure while starting ends the process so PM2 starts it again.
+let listening = false;
+process.on('unhandledRejection', (e) => {
+  console.error('[startup] unhandled rejection', e?.message || e);
+  if (!listening) process.exit(1);
+});
+
+/** After a reboot MySQL can come up after this app: wait for it (up to 5 minutes) instead of failing. */
+async function waitForDatabase() {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await db.raw('select 1');
+      if (attempt > 1) console.log(`[startup] database is up (attempt ${attempt})`);
+      return;
+    } catch (e) {
+      if (attempt >= 100) { console.error('[startup] database still unreachable, giving up:', e.message); process.exit(1); }
+      if (attempt === 1 || attempt % 10 === 0) console.warn(`[startup] waiting for the database: ${e.message}`);
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+}
+
+await waitForDatabase();
 await db.migrate.latest({ directory: new URL('./migrations', import.meta.url).pathname, loadExtensions: ['.js'] });
 
 const app = createApp();
@@ -41,6 +64,7 @@ if (process.env.WORKER !== 'false') {
 }
 
 server.listen(config.port, () => {
+  listening = true;
   console.log(`[${config.brand}] API on :${config.port}  ·  webhook ${config.apiUrl}/webhooks/whatsapp`);
 });
 
