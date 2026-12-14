@@ -18,6 +18,7 @@ export async function processWebhook(body) {
   if (body?.object !== 'whatsapp_business_account') return;
   for (const entry of body.entry || []) {
     for (const change of entry.changes || []) {
+      if (change.field === 'message_template_status_update') { await applyTemplateStatus(change.value || {}); continue; }
       if (change.field !== 'messages') continue;
       const v = change.value || {};
       const number = await db('wa_numbers').where({ phone_number_id: v.metadata?.phone_number_id }).first();
@@ -31,6 +32,16 @@ export async function processWebhook(body) {
       }
     }
   }
+}
+
+/** Meta's review result for a template (new or edited): APPROVED, REJECTED, PAUSED, DISABLED... */
+async function applyTemplateStatus(v) {
+  if (!v.message_template_id || !v.event) return;
+  const row = { status: String(v.event).toUpperCase(), updated_at: now() };
+  await db('templates').where({ meta_id: String(v.message_template_id) })
+    .update({ ...row, rejected_reason: v.reason && v.reason !== 'NONE' ? String(v.reason).slice(0, 250) : null });
+  const t = await db('templates').where({ meta_id: String(v.message_template_id) }).first();
+  if (t) publish(t.tenant_id, 'template.status', { id: t.id, status: row.status });
 }
 
 export async function receiveMessage({ tenant, number, message: m, profileName }) {

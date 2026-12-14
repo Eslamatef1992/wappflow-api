@@ -19,6 +19,10 @@ function withExamples(components) {
     if (c.type === 'HEADER' && c.format === 'TEXT' && vars && !c.example?.header_text) {
       return { ...c, example: { header_text: [c.examples?.[0] || 'value'] } };
     }
+    if (c.type === 'BUTTONS') {
+      // a website link ending in {{1}} needs a full example link for Meta's review
+      return { ...c, buttons: (c.buttons || []).map((b) => (b.type === 'URL' && /\{\{1\}\}/.test(b.url || '') && !b.example ? { ...b, example: [String(b.url).replace('{{1}}', b.sample || 'ABC123')] } : b)).map(({ sample, ...b }) => b) };
+    }
     const { examples, ...rest } = c;
     return rest;
   }).map(({ examples, ...c }) => c);
@@ -60,6 +64,34 @@ async function saveTemplate(tenantId, number, result, { name, language, category
   });
   return serialize(await db('templates').where({ id }).first());
 }
+
+// Meta's rules for editing: only APPROVED, REJECTED or PAUSED templates; the name and language never change;
+// an approved template keeps its category and can be edited once a day, 10 times in 30 days (Meta enforces this).
+const EDITABLE = ['APPROVED', 'REJECTED', 'PAUSED'];
+r.put('/templates/:id', h(async (req, res) => {
+  const t = await db('templates').where({ id: req.params.id, tenant_id: req.tenant.id }).first();
+  if (!t) throw notFound('Template');
+  const status = String(t.status || '').toUpperCase();
+  if (!EDITABLE.includes(status)) throw bad(`Templates that are ${status.toLowerCase().replace(/_/g, ' ')} can't be edited yet. Meta allows edits to approved, rejected or paused templates.`);
+  const b = req.body || {};
+  const components = withExamples(b.components || []);
+  if (!components.some((c) => c.type === 'BODY' && c.text)) throw bad('Body text is required');
+  let category = t.category;
+  if (b.category && b.category !== t.category) {
+    if (status === 'APPROVED') throw bad("Meta doesn't allow changing the category of an approved template");
+    if (!['MARKETING', 'UTILITY', 'AUTHENTICATION'].includes(b.category)) throw bad('Invalid category');
+    category = b.category;
+  }
+  const number = t.wa_number_id ? await db('wa_numbers').where({ id: t.wa_number_id }).first() : null;
+  let newStatus = status;
+  if (number && t.meta_id) {
+    const result = await clientFor(number).editTemplate(t.meta_id, { category: category !== t.category ? category : undefined, components });
+    // live templates go back to review (Meta re-approves edited approved/paused templates unless they fail review)
+    newStatus = result.status || (number.mode === 'live' ? 'PENDING' : 'APPROVED');
+  }
+  await db('templates').where({ id: t.id }).update({ components: s(components), category, status: newStatus, rejected_reason: null, updated_at: now() });
+  res.json(serialize(await db('templates').where({ id: t.id }).first()));
+}));
 
 r.post('/templates', h(async (req, res) => {
   res.status(201).json(await submitTemplate(req.tenant.id, req.body || {}));

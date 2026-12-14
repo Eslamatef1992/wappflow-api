@@ -91,3 +91,54 @@ test('with a live number, Meta\'s library is browsed and templates are created f
     globalThis.fetch = real;
   }
 });
+
+test('templates can be edited like in Meta: same name and language, new text and buttons', async () => {
+  const list = (await call('GET', '/api/app/templates')).data;
+  const t = list.find((x) => x.name === 'my_order_ok');
+  const components = [
+    { type: 'HEADER', format: 'TEXT', text: 'Order update' },
+    { type: 'BODY', text: 'Hi {{1}}, your order {{2}} is confirmed.', examples: ['Sara', '#77'] },
+    { type: 'FOOTER', text: 'Thanks for shopping with us' },
+    { type: 'BUTTONS', buttons: [{ type: 'QUICK_REPLY', text: 'Thanks' }, { type: 'URL', text: 'Track', url: 'https://shop.kw/t/{{1}}' }, { type: 'PHONE_NUMBER', text: 'Call us', phone_number: '+96550000000' }] },
+  ];
+  const r = await call('PUT', `/api/app/templates/${t.id}`, { components, category: t.category });
+  assert.equal(r.status, 200);
+  assert.equal(r.data.name, 'my_order_ok');
+  assert.equal(r.data.components.find((c) => c.type === 'BODY').example.body_text[0][1], '#77');
+  assert.deepEqual(r.data.components.find((c) => c.type === 'BUTTONS').buttons[1].example, ['https://shop.kw/t/ABC123']);
+  assert.equal((await call('PUT', `/api/app/templates/${t.id}`, { components, category: 'MARKETING' })).status, 400, 'approved: category is locked');
+  assert.equal((await call('PUT', `/api/app/templates/${t.id}`, { components: [{ type: 'BODY', text: '' }] })).status, 400);
+  await db('templates').where({ id: t.id }).update({ status: 'PENDING' });
+  assert.equal((await call('PUT', `/api/app/templates/${t.id}`, { components })).status, 400, 'in review: not editable yet');
+  await db('templates').where({ id: t.id }).update({ status: 'REJECTED' });
+  assert.equal((await call('PUT', `/api/app/templates/${t.id}`, { components, category: 'MARKETING' })).data.category, 'MARKETING', 'rejected: category may change');
+});
+
+test("Meta's template review webhook updates the status", async () => {
+  const { processWebhook } = await import('../src/whatsapp/inbound.js');
+  const t = (await call('GET', '/api/app/templates')).data.find((x) => x.meta_id === 'META9');
+  await processWebhook({ object: 'whatsapp_business_account', entry: [{ changes: [{ field: 'message_template_status_update', value: { event: 'REJECTED', message_template_id: 'META9', reason: 'INCORRECT_CATEGORY' } }] }] });
+  const after = await db('templates').where({ id: t.id }).first();
+  assert.equal(after.status, 'REJECTED');
+  assert.equal(after.rejected_reason, 'INCORRECT_CATEGORY');
+});
+
+test('editing a live template sends the new components to Meta and goes back to review', async () => {
+  const t = await db('templates').where({ meta_id: 'META9' }).first();
+  const real = globalThis.fetch;
+  const sent = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    if (!String(url).includes('graph.facebook.com')) return real(url, opts);
+    sent.push([String(url), opts.method, JSON.parse(opts.body || '{}')]);
+    return new Response(JSON.stringify({ success: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  try {
+    const r = await call('PUT', `/api/app/templates/${t.id}`, { components: [{ type: 'BODY', text: 'Your order {{1}} is on the way.', examples: ['#12'] }] });
+    assert.equal(r.status, 200);
+    assert.equal(r.data.status, 'PENDING');
+    assert.match(sent[0][0], /\/META9$/);
+    assert.equal(sent[0][1], 'POST');
+    assert.equal(sent[0][2].components[0].example.body_text[0][0], '#12');
+    assert.equal(sent[0][2].category, undefined, 'category is not sent when unchanged');
+  } finally { globalThis.fetch = real; }
+});

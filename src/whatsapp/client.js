@@ -82,6 +82,12 @@ export function clientFor(number) {
       return graph(token, 'POST', `/${number.waba_id}/message_templates`, { name, language, category, components });
     },
 
+    /** Edit a template (Meta: only category, components and time-to-live can change; components are replaced as a whole). */
+    async editTemplate(metaId, { category, components }) {
+      if (isMock) return { success: true, status: 'APPROVED' };
+      return graph(token, 'POST', `/${metaId}`, { ...(category ? { category } : {}), components });
+    },
+
     /** Meta's Template Library: pre-written utility templates that businesses can use as they are. */
     async templateLibrary({ search, topic, usecase, industry, language, name } = {}) {
       if (isMock) return null;
